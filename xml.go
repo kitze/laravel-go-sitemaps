@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -100,6 +101,38 @@ func writeEscapedXML(b *strings.Builder, input string) {
 		}
 	}
 }
+
+func escapedXMLLen(input string) int {
+	n := 0
+	for _, r := range input {
+		switch r {
+		case '&':
+			n += len("&amp;")
+		case '<':
+			n += len("&lt;")
+		case '>':
+			n += len("&gt;")
+		case '"':
+			n += len("&quot;")
+		case '\'':
+			n += len("&apos;")
+		default:
+			if isXML10SafeRune(r) {
+				n += utf8.RuneLen(r)
+			}
+		}
+	}
+	return n
+}
+
+const (
+	xmlDeclLine        = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+	urlsetOpenBase     = "<urlset xmlns=\"" + sitemapXMLNS + "\">\n"
+	urlsetImageNSAttr  = " xmlns:image=\"" + imageXMLNS + "\""
+	sitemapIndexOpen   = "<sitemapindex xmlns=\"" + sitemapXMLNS + "\">\n"
+	urlsetBaseOverhead = len(xmlDeclLine) + len(urlsetOpenBase) + len(urlsetCloseTag)
+	indexBaseOverhead  = len(xmlDeclLine) + len(sitemapIndexOpen) + len(sitemapIndexClose)
+)
 
 // EscapeXML strictly escapes text for XML 1.0 text nodes, stripping disallowed C0/C1 control
 // characters and XML 1.0 illegal noncharacters (U+FFFE, U+FFFF).
@@ -408,6 +441,7 @@ type SitemapBuilder struct {
 	allowedImageHosts map[string]struct{}
 	entries           []validatedURL
 	hasImages         bool
+	estimatedBytes    int
 }
 
 // NewBuilder creates a SitemapBuilder pinned to the origin baseURL.
@@ -419,6 +453,7 @@ func NewBuilder(baseURL string) (*SitemapBuilder, error) {
 	return &SitemapBuilder{
 		baseURL:           parsed,
 		allowedImageHosts: make(map[string]struct{}),
+		estimatedBytes:    urlsetBaseOverhead,
 	}, nil
 }
 
@@ -431,6 +466,7 @@ func BuilderFromConfig(cfg *Config) (*SitemapBuilder, error) {
 	b := &SitemapBuilder{
 		baseURL:           base,
 		allowedImageHosts: make(map[string]struct{}),
+		estimatedBytes:    urlsetBaseOverhead,
 	}
 	for _, h := range cfg.ParsedAllowedImageHosts() {
 		b.AllowImageHost(h)
@@ -480,6 +516,24 @@ func (b *SitemapBuilder) Add(entry SitemapURL) error {
 		}
 	}
 
+	entryBytes := len("  <url>\n    <loc>") + escapedXMLLen(loc) + len("</loc>\n") + len("  </url>\n")
+	if lastmod != "" {
+		entryBytes += len("    <lastmod>") + escapedXMLLen(lastmod) + len("</lastmod>\n")
+	}
+	if entry.ChangeFreq != "" {
+		entryBytes += len("    <changefreq>") + len(entry.ChangeFreq) + len("</changefreq>\n")
+	}
+	if priority != "" {
+		entryBytes += len("    <priority>") + len(priority) + len("</priority>\n")
+	}
+	nsDelta := 0
+	if !b.hasImages && len(entry.Images) > 0 {
+		nsDelta = len(urlsetImageNSAttr)
+	}
+	if b.estimatedBytes+nsDelta+entryBytes > MaxSitemapBytes {
+		return wrapError(ErrDocumentTooLarge, fmt.Sprintf("%d exceeds %d bytes", b.estimatedBytes+nsDelta+entryBytes, MaxSitemapBytes), nil)
+	}
+
 	var imgs []validatedImage
 	for _, img := range entry.Images {
 		imgLoc, err := resolveAndValidateImageURL(b.baseURL, b.allowedImageHosts, img.Loc)
@@ -494,11 +548,23 @@ func (b *SitemapBuilder) Add(entry SitemapURL) error {
 		if err != nil {
 			return err
 		}
+		imgBytes := len("    <image:image>\n      <image:loc>") + escapedXMLLen(imgLoc) + len("</image:loc>\n") + len("    </image:image>\n")
+		if title != "" {
+			imgBytes += len("      <image:title>") + escapedXMLLen(title) + len("</image:title>\n")
+		}
+		if caption != "" {
+			imgBytes += len("      <image:caption>") + escapedXMLLen(caption) + len("</image:caption>\n")
+		}
+		entryBytes += imgBytes
+		if b.estimatedBytes+nsDelta+entryBytes > MaxSitemapBytes {
+			return wrapError(ErrDocumentTooLarge, fmt.Sprintf("%d exceeds %d bytes", b.estimatedBytes+nsDelta+entryBytes, MaxSitemapBytes), nil)
+		}
 		imgs = append(imgs, validatedImage{loc: imgLoc, title: title, caption: caption})
 	}
 	if len(imgs) > 0 {
 		b.hasImages = true
 	}
+	b.estimatedBytes += nsDelta + entryBytes
 
 	b.entries = append(b.entries, validatedURL{
 		loc:        loc,
@@ -594,8 +660,9 @@ func (b *SitemapBuilder) BuildWithMaxBytes(maxBytes int) (string, error) {
 
 // SitemapIndexBuilder builds a spec-compliant XML <sitemapindex> document.
 type SitemapIndexBuilder struct {
-	baseURL *url.URL
-	entries []SitemapIndexEntry
+	baseURL        *url.URL
+	entries        []SitemapIndexEntry
+	estimatedBytes int
 }
 
 // NewIndexBuilder creates a SitemapIndexBuilder pinned to baseURL.
@@ -604,7 +671,7 @@ func NewIndexBuilder(baseURL string) (*SitemapIndexBuilder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SitemapIndexBuilder{baseURL: parsed}, nil
+	return &SitemapIndexBuilder{baseURL: parsed, estimatedBytes: indexBaseOverhead}, nil
 }
 
 // IndexBuilderFromConfig creates a SitemapIndexBuilder from Config.
@@ -613,7 +680,7 @@ func IndexBuilderFromConfig(cfg *Config) (*SitemapIndexBuilder, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SitemapIndexBuilder{baseURL: base}, nil
+	return &SitemapIndexBuilder{baseURL: base, estimatedBytes: indexBaseOverhead}, nil
 }
 
 func (b *SitemapIndexBuilder) Len() int { return len(b.entries) }
@@ -634,6 +701,14 @@ func (b *SitemapIndexBuilder) Add(entry SitemapIndexEntry) error {
 			return err
 		}
 	}
+	entryBytes := len("  <sitemap>\n    <loc>") + escapedXMLLen(loc) + len("</loc>\n") + len("  </sitemap>\n")
+	if lastmod != "" {
+		entryBytes += len("    <lastmod>") + escapedXMLLen(lastmod) + len("</lastmod>\n")
+	}
+	if b.estimatedBytes+entryBytes > MaxSitemapBytes {
+		return wrapError(ErrDocumentTooLarge, fmt.Sprintf("%d exceeds %d bytes", b.estimatedBytes+entryBytes, MaxSitemapBytes), nil)
+	}
+	b.estimatedBytes += entryBytes
 	b.entries = append(b.entries, SitemapIndexEntry{Loc: loc, Lastmod: lastmod})
 	return nil
 }

@@ -142,21 +142,12 @@ func XMLResponseWithCacheControl(xmlBody string, r *web.Request, cacheControl st
 }
 
 // CachedXMLResponse serves a public XML sitemap backed by Laravel's cache store (when ttlSecs > 0).
-// Conditional GET/HEAD requests matching the cached ETag return 304 without calling build or reading XML.
+// Conditional GET/HEAD requests matching the cached ETag return 304 without calling build.
 func CachedXMLResponse(ctx context.Context, cacheKey string, r *web.Request, ttlSecs uint64, build func(ctx context.Context) (string, error)) (*web.Response, error) {
 	cc := formatPublicCacheControl(ttlSecs)
-	etagKey := "sitemaps:etag:" + cacheKey
 	xmlKey := "sitemaps:xml:" + cacheKey
 
 	if ttlSecs > 0 && hasLaravelCache(ctx) {
-		if cachedETag, ok, err := cache.Get[string](ctx, etagKey); err == nil && ok {
-			if IfNoneMatchMatches(r, cachedETag) {
-				return (&web.Response{Status: http.StatusNotModified, Header: make(http.Header)}).
-					WithHeader("ETag", cachedETag).
-					WithHeader("Cache-Control", cc).
-					WithHeader("X-Content-Type-Options", "nosniff"), nil
-			}
-		}
 		if entry, ok, err := cache.Get[cachedSitemapEntry](ctx, xmlKey); err == nil && ok {
 			return xmlResponseWithETag(entry.XML, entry.ETag, r, cc), nil
 		}
@@ -171,7 +162,6 @@ func CachedXMLResponse(ctx context.Context, cacheKey string, r *web.Request, ttl
 	if ttlSecs > 0 && hasLaravelCache(ctx) {
 		ttl := time.Duration(ttlSecs) * time.Second
 		_ = cache.Put(ctx, xmlKey, cachedSitemapEntry{XML: xmlBody, ETag: etag}, ttl)
-		_ = cache.Put(ctx, etagKey, etag, ttl)
 	}
 
 	return xmlResponseWithETag(xmlBody, etag, r, cc), nil

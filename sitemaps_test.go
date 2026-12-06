@@ -7,12 +7,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/crypt"
+	"go.laravel.com/routing"
 
 	"github.com/kitze/laravel-go-sitemaps"
 )
@@ -329,5 +331,166 @@ func TestLaravelMountedSitemapRobotsAndETagCaching(t *testing.T) {
 	app.ServeHTTP(recK, reqK)
 	if recK.Code != http.StatusOK || recK.Body.String() != "verify-key-9999" {
 		t.Fatalf("unexpected key file response: code=%d body=%q", recK.Code, recK.Body.String())
+	}
+}
+
+func TestSitemapBuilderRejects50MiBOverflowEarlyInAdd(t *testing.T) {
+	t.Parallel()
+
+	b, err := sitemaps.NewBuilder("https://acme.test")
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	bigPath := "/" + strings.Repeat("a", 1900)
+	sharedImgs := make([]sitemaps.SitemapImage, sitemaps.MaxImagesPerURL)
+	for i := range sharedImgs {
+		sharedImgs[i] = sitemaps.SitemapImage{Loc: bigPath}
+	}
+	urls := make([]sitemaps.SitemapURL, 100)
+	for i := range urls {
+		urls[i] = sitemaps.SitemapURL{Loc: "/p", Images: sharedImgs}
+	}
+
+	if err := b.AddAll(urls); !errors.Is(err, sitemaps.ErrDocumentTooLarge) {
+		t.Fatalf("AddAll oversized err=%v, want ErrDocumentTooLarge", err)
+	}
+	// ~1.95 MB per URL => should reject around 27 URLs, far below 100.
+	if b.Len() >= 40 {
+		t.Fatalf("expected early rejection well before 40 entries, got %d", b.Len())
+	}
+	// Existing accepted entries still serialize cleanly within the 50 MiB cap.
+	xmlStr, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build after early rejection failed: %v", err)
+	}
+	if len(xmlStr) > sitemaps.MaxSitemapBytes {
+		t.Fatalf("serialized size %d exceeds MaxSitemapBytes", len(xmlStr))
+	}
+}
+
+func TestSitemapsConfigDeepCopyPreventsRace(t *testing.T) {
+	t.Parallel()
+
+	prio := float32(0.8)
+	cfg := sitemaps.DefaultConfig()
+	cfg.BaseURL = "https://acme.test"
+	cfg.URLs = []sitemaps.SitemapURL{{
+		Loc:      "/original",
+		Priority: &prio,
+		Images:   []sitemaps.SitemapImage{{Loc: "/img.png", Title: "Orig"}},
+	}}
+	cfg.RobotsAllow = []string{"/"}
+	cfg.RobotsDisallow = []string{"/admin"}
+
+	svc, err := sitemaps.NewService(cfg)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Mutate caller's original Config after NewService.
+	cfg.URLs[0].Loc = "/mutated-input"
+	cfg.URLs[0].Images[0].Loc = "/mutated.png"
+	*cfg.URLs[0].Priority = 0.1
+	cfg.RobotsDisallow[0] = "/mutated"
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			snap := svc.Config()
+			snap.URLs[0].Loc = "/mutated-snap"
+			snap.URLs[0].Images[0].Loc = "/mutated-snap.png"
+			*snap.URLs[0].Priority = 0.2
+			snap.RobotsAllow[0] = "/bad"
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			xmlStr, err := svc.BuildXML(context.Background())
+			if err != nil {
+				t.Errorf("BuildXML failed: %v", err)
+				return
+			}
+			if !strings.Contains(xmlStr, "https://acme.test/original") ||
+				!strings.Contains(xmlStr, "https://acme.test/img.png") ||
+				!strings.Contains(xmlStr, "<priority>0.8</priority>") {
+				t.Errorf("service state mutated unexpectedly:\n%s", xmlStr)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func TestMultiInstanceSitemapsIsolatedCacheKeys(t *testing.T) {
+	t.Parallel()
+
+	cfgA := sitemaps.DefaultConfig()
+	cfgA.BaseURL = "https://a.test"
+	cfgA.SitemapPath = "/sitemap-a.xml"
+	cfgA.URLs = []sitemaps.SitemapURL{{Loc: "/only-a"}}
+	svcA, err := sitemaps.NewService(cfgA)
+	if err != nil {
+		t.Fatalf("NewService A: %v", err)
+	}
+
+	cfgB := sitemaps.DefaultConfig()
+	cfgB.BaseURL = "https://b.test"
+	cfgB.SitemapPath = "/sitemap-b.xml"
+	cfgB.URLs = []sitemaps.SitemapURL{{Loc: "/only-b"}}
+	svcB, err := sitemaps.NewService(cfgB)
+	if err != nil {
+		t.Fatalf("NewService B: %v", err)
+	}
+
+	app := newTestApp(t, nil, laravel.Options{
+		Routes: laravel.Routes{
+			Bare: func(r *routing.Router, _ *config.Config) {
+				r.Get("/sitemap-a.xml", svcA.SitemapHandler)
+				r.Get("/sitemap-b.xml", svcB.SitemapHandler)
+			},
+		},
+	})
+
+	recA := httptest.NewRecorder()
+	app.ServeHTTP(recA, httptest.NewRequest(http.MethodGet, "/sitemap-a.xml", nil))
+	if recA.Code != http.StatusOK || !strings.Contains(recA.Body.String(), "https://a.test/only-a") {
+		t.Fatalf("sitemap A unexpected: code=%d body=%s", recA.Code, recA.Body.String())
+	}
+
+	recB := httptest.NewRecorder()
+	app.ServeHTTP(recB, httptest.NewRequest(http.MethodGet, "/sitemap-b.xml", nil))
+	if recB.Code != http.StatusOK || !strings.Contains(recB.Body.String(), "https://b.test/only-b") || strings.Contains(recB.Body.String(), "a.test") {
+		t.Fatalf("sitemap B contaminated by A: code=%d body=%s", recB.Code, recB.Body.String())
+	}
+}
+
+func TestSitemapAndRobotsGenerationFailuresReturn500Fault(t *testing.T) {
+	t.Parallel()
+
+	pkg := sitemaps.New(func(cfg *sitemaps.Config) {
+		cfg.CacheTTLSecs = 0
+		cfg.URLProvider = func(context.Context) ([]sitemaps.SitemapURL, error) {
+			return []sitemaps.SitemapURL{{Loc: "https://evil.other/bad"}}, nil
+		}
+		cfg.RobotsDisallow = []string{"/bad\nInjected: yes"}
+	})
+
+	app := newTestApp(t, map[string]string{"APP_DEBUG": "false"}, laravel.Options{
+		Packages: []laravel.Package{pkg},
+	})
+
+	recS := httptest.NewRecorder()
+	app.ServeHTTP(recS, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if recS.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /sitemap.xml generation error status = %d, want 500 (body=%s)", recS.Code, recS.Body.String())
+	}
+
+	recR := httptest.NewRecorder()
+	app.ServeHTTP(recR, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
+	if recR.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /robots.txt generation error status = %d, want 500 (body=%s)", recR.Code, recR.Body.String())
 	}
 }

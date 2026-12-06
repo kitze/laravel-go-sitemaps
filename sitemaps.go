@@ -6,6 +6,7 @@ package sitemaps
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -122,18 +123,47 @@ func (s *Sitemaps) init(cfg Config) error {
 		return err
 	}
 
+	cloned := cloneConfig(cfg)
 	s.mu.Lock()
-	s.cfg = cfg
-	s.indexNow = NewIndexNowClient(cfg)
+	s.cfg = cloned
+	s.indexNow = NewIndexNowClient(cloned)
 	s.mu.Unlock()
 	return nil
 }
 
-// Config returns a copy of the active Sitemaps configuration.
+func cloneConfig(cfg Config) Config {
+	out := cfg
+	if cfg.URLs != nil {
+		out.URLs = make([]SitemapURL, len(cfg.URLs))
+		for i, u := range cfg.URLs {
+			copied := u
+			if u.Priority != nil {
+				p := *u.Priority
+				copied.Priority = &p
+			}
+			copied.Images = slices.Clone(u.Images)
+			out.URLs[i] = copied
+		}
+	}
+	out.RobotsAllow = slices.Clone(cfg.RobotsAllow)
+	out.RobotsDisallow = slices.Clone(cfg.RobotsDisallow)
+	return out
+}
+
+func (s *Sitemaps) cacheKey(cfg Config) string {
+	base, err := cfg.ResolvedBaseURL()
+	if err != nil {
+		return defaultSitemapCacheKey
+	}
+	sitemapPath := normalizeRoutePath(cfg.SitemapPath, DefaultSitemapPath)
+	return strings.TrimRight(base.String(), "/") + sitemapPath
+}
+
+// Config returns a deep copy of the active Sitemaps configuration slices and pointers.
 func (s *Sitemaps) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg
+	return cloneConfig(s.cfg)
 }
 
 // IndexNow returns the configured IndexNow submission client.
@@ -177,21 +207,29 @@ func (s *Sitemaps) BuildXML(ctx context.Context) (string, error) {
 	return b.Build()
 }
 
-// InvalidateCache removes the cached sitemap XML and ETag from Laravel's cache store.
+// InvalidateCache removes the cached sitemap XML from Laravel's cache store.
 func (s *Sitemaps) InvalidateCache(ctx context.Context) {
 	if !hasLaravelCache(ctx) {
 		return
 	}
-	_ = cache.Forget(ctx, "sitemaps:xml:"+defaultSitemapCacheKey)
-	_ = cache.Forget(ctx, "sitemaps:etag:"+defaultSitemapCacheKey)
+	key := s.cacheKey(s.Config())
+	_ = cache.Forget(ctx, "sitemaps:xml:"+key)
+	_ = cache.Forget(ctx, "sitemaps:etag:"+key)
+}
+
+func failGeneration(err error) *web.Response {
+	if web.StatusOf(err) < http.StatusInternalServerError {
+		return web.Fail(&web.Error{Status: http.StatusInternalServerError, Err: err})
+	}
+	return web.Fail(err)
 }
 
 // SitemapHandler handles GET /sitemap.xml with caching, strong ETag, and 304 Not Modified.
 func (s *Sitemaps) SitemapHandler(r *web.Request) *web.Response {
 	cfg := s.Config()
-	res, err := CachedXMLResponse(r, defaultSitemapCacheKey, r, cfg.CacheTTLSecs, s.BuildXML)
+	res, err := CachedXMLResponse(r, s.cacheKey(cfg), r, cfg.CacheTTLSecs, s.BuildXML)
 	if err != nil {
-		return web.Fail(err)
+		return failGeneration(err)
 	}
 	return res
 }
@@ -202,7 +240,7 @@ func (s *Sitemaps) RobotsHandler(r *web.Request) *web.Response {
 	if cfg.RobotsBuilder != nil {
 		body, err := cfg.RobotsBuilder(r)
 		if err != nil {
-			return web.Fail(err)
+			return failGeneration(err)
 		}
 		return web.Text(body).
 			WithStatus(http.StatusOK).
@@ -220,7 +258,7 @@ func (s *Sitemaps) RobotsHandler(r *web.Request) *web.Response {
 	}
 	res, err := TryRobotsTxtResponse(cfg.RobotsAllow, cfg.RobotsDisallow, sitemapURL, cfg.CacheTTLSecs)
 	if err != nil {
-		return web.Fail(err)
+		return failGeneration(err)
 	}
 	return res
 }
