@@ -5,20 +5,199 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/cache"
 	"go.laravel.com/web"
 )
 
-const privateCacheControl = "private, no-store"
+const (
+	privateCacheControl = "private, no-store"
+	maxCacheTTLSecs     = uint64(math.MaxInt64 / int64(time.Second))
+	maxCacheTTLDuration = time.Duration(maxCacheTTLSecs) * time.Second
+	minCacheGenTTL      = 30 * 24 * time.Hour
+)
 
 type cachedSitemapEntry struct {
 	XML  string `json:"xml"`
 	ETag string `json:"etag"`
+}
+
+type sitemapFlightKey struct {
+	cache *cache.Cache
+	key   string
+	gen   int64
+}
+
+type sitemapFlightCall struct {
+	waiters  int
+	done     chan struct{}
+	cancel   context.CancelFunc
+	entry    cachedSitemapEntry
+	err      error
+	panicked bool
+	panicVal any
+}
+
+type sitemapFlightGroup struct {
+	mu    sync.Mutex
+	calls map[sitemapFlightKey]*sitemapFlightCall
+}
+
+var sitemapFlights sitemapFlightGroup
+
+func (g *sitemapFlightGroup) do(ctx context.Context, key sitemapFlightKey, fn func(context.Context) (cachedSitemapEntry, error)) (cachedSitemapEntry, error) {
+	if err := ctx.Err(); err != nil {
+		return cachedSitemapEntry{}, err
+	}
+
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[sitemapFlightKey]*sitemapFlightCall)
+	}
+	call, exists := g.calls[key]
+	if exists {
+		call.waiters++
+		g.mu.Unlock()
+	} else {
+		buildCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		call = &sitemapFlightCall{
+			waiters: 1,
+			done:    make(chan struct{}),
+			cancel:  cancel,
+		}
+		g.calls[key] = call
+		g.mu.Unlock()
+
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					call.panicked = true
+					call.panicVal = rec
+				}
+				g.mu.Lock()
+				if g.calls[key] == call {
+					delete(g.calls, key)
+				}
+				g.mu.Unlock()
+				cancel()
+				close(call.done)
+			}()
+			call.entry, call.err = fn(buildCtx)
+		}()
+	}
+
+	select {
+	case <-call.done:
+		if call.panicked {
+			panic(call.panicVal)
+		}
+		return call.entry, call.err
+	case <-ctx.Done():
+		var shouldCancel bool
+		g.mu.Lock()
+		call.waiters--
+		if call.waiters == 0 && g.calls[key] == call {
+			delete(g.calls, key)
+			shouldCancel = true
+		}
+		g.mu.Unlock()
+		if shouldCancel {
+			call.cancel()
+		}
+		return cachedSitemapEntry{}, ctx.Err()
+	}
+}
+
+func validateCacheTTLSecs(ttlSecs uint64) (time.Duration, error) {
+	if ttlSecs > maxCacheTTLSecs {
+		return 0, wrapError(ErrInvalidInput, "cache TTL exceeds time.Duration range", nil)
+	}
+	return time.Duration(ttlSecs) * time.Second, nil
+}
+
+func cacheGenTTLFor(ttl time.Duration) time.Duration {
+	if ttl >= maxCacheTTLDuration/2 {
+		return maxCacheTTLDuration
+	}
+	if doubled := ttl * 2; doubled > minCacheGenTTL {
+		return doubled
+	}
+	return minCacheGenTTL
+}
+
+func cacheGenKey(cacheKey string) string {
+	return "sitemaps:gen:" + cacheKey
+}
+
+func xmlCacheKey(cacheKey string, gen int64) string {
+	if gen == 0 {
+		return "sitemaps:xml:" + cacheKey
+	}
+	return "sitemaps:xml:" + cacheKey + ":g" + strconv.FormatInt(gen, 10)
+}
+
+func reportCacheError(ctx context.Context, onErr func(context.Context, string, string, error), op, key string, err error) {
+	if err == nil {
+		return
+	}
+	if onErr != nil {
+		onErr(ctx, op, key, err)
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	slog.WarnContext(ctx, "sitemaps cache operation failed", "op", op, "key", key, "error", err)
+}
+
+func readCacheGen(ctx context.Context, c *cache.Cache, cacheKey string, onErr func(context.Context, string, string, error)) int64 {
+	genKey := cacheGenKey(cacheKey)
+	gen, ok, err := c.Get[int64](ctx, genKey)
+	if err != nil {
+		reportCacheError(ctx, onErr, "get_gen", genKey, err)
+		return 0
+	}
+	if !ok {
+		return 0
+	}
+	return gen
+}
+
+func invalidateSitemapCache(ctx context.Context, cacheKey string, ttlSecs uint64) error {
+	c := laravelCacheFrom(ctx)
+	if c == nil {
+		return nil
+	}
+	var genTTL time.Duration
+	if ttl, err := validateCacheTTLSecs(ttlSecs); err == nil {
+		genTTL = cacheGenTTLFor(ttl)
+	} else {
+		genTTL = minCacheGenTTL
+	}
+
+	genKey := cacheGenKey(cacheKey)
+	newGen, err := c.IncrementOrAdd(ctx, genKey, 1, genTTL)
+	if err != nil {
+		return err
+	}
+	if newGen > 1 {
+		if _, err := c.Touch(ctx, genKey, genTTL); err != nil {
+			return err
+		}
+	}
+	prevXMLKey := xmlCacheKey(cacheKey, newGen-1)
+	if err := c.Forget(ctx, prevXMLKey); err != nil {
+		return err
+	}
+	return nil
 }
 
 // ComputeETag computes a deterministic strong quoted SHA-256 ETag (`"<32-hex>"`).
@@ -142,15 +321,71 @@ func XMLResponseWithCacheControl(xmlBody string, r *web.Request, cacheControl st
 }
 
 // CachedXMLResponse serves a public XML sitemap backed by Laravel's cache store (when ttlSecs > 0).
-// Conditional GET/HEAD requests matching the cached ETag return 304 without calling build.
+// Concurrent cache misses for the same cache key coalesce into a single build, and conditional
+// GET/HEAD requests matching the cached ETag return 304 without calling build.
 func CachedXMLResponse(ctx context.Context, cacheKey string, r *web.Request, ttlSecs uint64, build func(ctx context.Context) (string, error)) (*web.Response, error) {
-	cc := formatPublicCacheControl(ttlSecs)
-	xmlKey := "sitemaps:xml:" + cacheKey
+	return cachedXMLResponse(ctx, cacheKey, r, ttlSecs, build, nil)
+}
 
-	if ttlSecs > 0 && hasLaravelCache(ctx) {
-		if entry, ok, err := cache.Get[cachedSitemapEntry](ctx, xmlKey); err == nil && ok {
+func cachedXMLResponse(ctx context.Context, cacheKey string, r *web.Request, ttlSecs uint64, build func(ctx context.Context) (string, error), onCacheError func(context.Context, string, string, error)) (*web.Response, error) {
+	ttl, err := validateCacheTTLSecs(ttlSecs)
+	if err != nil {
+		return nil, err
+	}
+	cc := formatPublicCacheControl(ttlSecs)
+	c := laravelCacheFrom(ctx)
+
+	if ttlSecs > 0 && c != nil {
+		gen := readCacheGen(ctx, c, cacheKey, onCacheError)
+		xmlKey := xmlCacheKey(cacheKey, gen)
+
+		if entry, ok, getErr := c.Get[cachedSitemapEntry](ctx, xmlKey); getErr == nil && ok {
 			return xmlResponseWithETag(entry.XML, entry.ETag, r, cc), nil
+		} else if getErr != nil {
+			reportCacheError(ctx, onCacheError, "get", xmlKey, getErr)
 		}
+
+		entry, buildErr := sitemapFlights.do(ctx, sitemapFlightKey{
+			cache: c,
+			key:   cacheKey,
+			gen:   gen,
+		}, func(buildCtx context.Context) (cachedSitemapEntry, error) {
+			// Recheck cache in case another flight just populated this generation.
+			if cached, ok, getErr := c.Get[cachedSitemapEntry](buildCtx, xmlKey); getErr == nil && ok {
+				return cached, nil
+			} else if getErr != nil {
+				reportCacheError(buildCtx, onCacheError, "get", xmlKey, getErr)
+			}
+
+			xmlBody, err := build(buildCtx)
+			if err != nil {
+				return cachedSitemapEntry{}, err
+			}
+			built := cachedSitemapEntry{
+				XML:  xmlBody,
+				ETag: ComputeETag([]byte(xmlBody)),
+			}
+
+			// Only write to cache if this generation has not been invalidated while building.
+			curGen, ok, genErr := c.Get[int64](buildCtx, cacheGenKey(cacheKey))
+			if genErr != nil {
+				reportCacheError(buildCtx, onCacheError, "get_gen", cacheGenKey(cacheKey), genErr)
+			} else {
+				if !ok {
+					curGen = 0
+				}
+				if curGen == gen {
+					if putErr := c.Put(buildCtx, xmlKey, built, ttl); putErr != nil {
+						reportCacheError(buildCtx, onCacheError, "put", xmlKey, putErr)
+					}
+				}
+			}
+			return built, nil
+		})
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		return xmlResponseWithETag(entry.XML, entry.ETag, r, cc), nil
 	}
 
 	xmlBody, err := build(ctx)
@@ -158,25 +393,23 @@ func CachedXMLResponse(ctx context.Context, cacheKey string, r *web.Request, ttl
 		return nil, err
 	}
 	etag := ComputeETag([]byte(xmlBody))
-
-	if ttlSecs > 0 && hasLaravelCache(ctx) {
-		ttl := time.Duration(ttlSecs) * time.Second
-		_ = cache.Put(ctx, xmlKey, cachedSitemapEntry{XML: xmlBody, ETag: etag}, ttl)
-	}
-
 	return xmlResponseWithETag(xmlBody, etag, r, cc), nil
 }
 
-func hasLaravelCache(ctx context.Context) (ok bool) {
+func laravelCacheFrom(ctx context.Context) (c *cache.Cache) {
 	if ctx == nil {
-		return false
+		return nil
 	}
 	defer func() {
 		if recover() != nil {
-			ok = false
+			c = nil
 		}
 	}()
-	return cache.From(ctx) != nil
+	return cache.From(ctx)
+}
+
+func hasLaravelCache(ctx context.Context) bool {
+	return laravelCacheFrom(ctx) != nil
 }
 
 // --- robots.txt builder & response helpers ---
@@ -304,6 +537,11 @@ func validateRobotsSitemapURL(raw string) (string, error) {
 	if parsed.Fragment != "" || strings.Contains(trimmed, "#") {
 		return "", wrapError(ErrInvalidInput, "robots.txt sitemap_url must not contain fragments", nil)
 	}
+	normQuery, err := normalizeRawQuery(parsed.RawQuery)
+	if err != nil {
+		return "", wrapError(ErrInvalidInput, "robots.txt sitemap_url has "+err.Error(), nil)
+	}
+	parsed.RawQuery = normQuery
 	return parsed.String(), nil
 }
 

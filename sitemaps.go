@@ -5,13 +5,13 @@ package sitemaps
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
 
 	laravel "go.laravel.com"
-	"go.laravel.com/cache"
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
 	"go.laravel.com/web"
@@ -114,6 +114,9 @@ func (s *Sitemaps) init(cfg Config) error {
 	if _, err := cfg.ResolvedBaseURL(); err != nil {
 		return err
 	}
+	if _, err := validateCacheTTLSecs(cfg.CacheTTLSecs); err != nil {
+		return err
+	}
 	if strings.TrimSpace(cfg.IndexNowKey) != "" {
 		if _, err := cfg.ValidatedIndexNowKey(); err != nil {
 			return err
@@ -159,6 +162,14 @@ func (s *Sitemaps) cacheKey(cfg Config) string {
 	return strings.TrimRight(base.String(), "/") + sitemapPath
 }
 
+// configSnapshot returns a read-only view of the active configuration without cloning slices.
+// Callers must never mutate the returned slices or pointers.
+func (s *Sitemaps) configSnapshot() Config {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
 // Config returns a deep copy of the active Sitemaps configuration slices and pointers.
 func (s *Sitemaps) Config() Config {
 	s.mu.RLock()
@@ -175,19 +186,19 @@ func (s *Sitemaps) IndexNow() *IndexNowClient {
 
 // Builder constructs a fresh SitemapBuilder preconfigured with BaseURL and AllowedImageHosts.
 func (s *Sitemaps) Builder() (*SitemapBuilder, error) {
-	cfg := s.Config()
+	cfg := s.configSnapshot()
 	return BuilderFromConfig(&cfg)
 }
 
 // IndexBuilder constructs a fresh SitemapIndexBuilder preconfigured with BaseURL.
 func (s *Sitemaps) IndexBuilder() (*SitemapIndexBuilder, error) {
-	cfg := s.Config()
+	cfg := s.configSnapshot()
 	return IndexBuilderFromConfig(&cfg)
 }
 
 // BuildXML generates the XML sitemap document from URLProvider (if set) or static URLs.
 func (s *Sitemaps) BuildXML(ctx context.Context) (string, error) {
-	cfg := s.Config()
+	cfg := s.configSnapshot()
 	b, err := BuilderFromConfig(&cfg)
 	if err != nil {
 		return "", err
@@ -207,14 +218,22 @@ func (s *Sitemaps) BuildXML(ctx context.Context) (string, error) {
 	return b.Build()
 }
 
-// InvalidateCache removes the cached sitemap XML from Laravel's cache store.
+// InvalidateCache removes the cached sitemap XML from Laravel's cache store and advances the
+// cache generation so in-flight sitemap builds cannot repopulate stale data. Any backend error
+// is reported through Config.OnCacheError (or slog.WarnContext). Use InvalidateCacheWithError
+// to handle backend errors directly.
 func (s *Sitemaps) InvalidateCache(ctx context.Context) {
-	if !hasLaravelCache(ctx) {
-		return
+	cfg := s.configSnapshot()
+	if err := s.InvalidateCacheWithError(ctx); err != nil {
+		reportCacheError(ctx, cfg.OnCacheError, "invalidate", s.cacheKey(cfg), err)
 	}
-	key := s.cacheKey(s.Config())
-	_ = cache.Forget(ctx, "sitemaps:xml:"+key)
-	_ = cache.Forget(ctx, "sitemaps:etag:"+key)
+}
+
+// InvalidateCacheWithError advances the cache generation and deletes the cached sitemap XML
+// from Laravel's cache store, returning any backend error.
+func (s *Sitemaps) InvalidateCacheWithError(ctx context.Context) error {
+	cfg := s.configSnapshot()
+	return invalidateSitemapCache(ctx, s.cacheKey(cfg), cfg.CacheTTLSecs)
 }
 
 func failGeneration(err error) *web.Response {
@@ -226,9 +245,14 @@ func failGeneration(err error) *web.Response {
 
 // SitemapHandler handles GET /sitemap.xml with caching, strong ETag, and 304 Not Modified.
 func (s *Sitemaps) SitemapHandler(r *web.Request) *web.Response {
-	cfg := s.Config()
-	res, err := CachedXMLResponse(r, s.cacheKey(cfg), r, cfg.CacheTTLSecs, s.BuildXML)
+	cfg := s.configSnapshot()
+	res, err := cachedXMLResponse(r, s.cacheKey(cfg), r, cfg.CacheTTLSecs, s.BuildXML, cfg.OnCacheError)
 	if err != nil {
+		if errors.Is(err, ErrEmptySitemap) {
+			return (&web.Response{Status: http.StatusNotFound, Header: make(http.Header)}).
+				WithHeader("Cache-Control", "no-store").
+				WithHeader("X-Content-Type-Options", "nosniff")
+		}
 		return failGeneration(err)
 	}
 	return res
@@ -236,7 +260,7 @@ func (s *Sitemaps) SitemapHandler(r *web.Request) *web.Response {
 
 // RobotsHandler handles GET /robots.txt.
 func (s *Sitemaps) RobotsHandler(r *web.Request) *web.Response {
-	cfg := s.Config()
+	cfg := s.configSnapshot()
 	if cfg.RobotsBuilder != nil {
 		body, err := cfg.RobotsBuilder(r)
 		if err != nil {
@@ -256,7 +280,11 @@ func (s *Sitemaps) RobotsHandler(r *web.Request) *web.Response {
 			sitemapURL = strings.TrimRight(base.String(), "/") + sitemapPath
 		}
 	}
-	res, err := TryRobotsTxtResponse(cfg.RobotsAllow, cfg.RobotsDisallow, sitemapURL, cfg.CacheTTLSecs)
+	allow := cfg.RobotsAllow
+	if len(allow) == 0 && len(cfg.RobotsDisallow) == 0 {
+		allow = []string{"/"}
+	}
+	res, err := TryRobotsTxtResponse(allow, cfg.RobotsDisallow, sitemapURL, cfg.CacheTTLSecs)
 	if err != nil {
 		return failGeneration(err)
 	}

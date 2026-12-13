@@ -4,17 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/cache"
 	"go.laravel.com/config"
 	"go.laravel.com/crypt"
 	"go.laravel.com/routing"
+	"go.laravel.com/web"
 
 	"github.com/kitze/laravel-go-sitemaps"
 )
@@ -264,6 +268,7 @@ func TestLaravelMountedSitemapRobotsAndETagCaching(t *testing.T) {
 	var buildCalls atomic.Int32
 	pkg := sitemaps.New(func(cfg *sitemaps.Config) {
 		cfg.IndexNowKey = "verify-key-9999"
+		cfg.RobotsAllow = []string{"/"}
 		cfg.RobotsDisallow = []string{"/admin"}
 		cfg.URLProvider = func(context.Context) ([]sitemaps.SitemapURL, error) {
 			buildCalls.Add(1)
@@ -492,5 +497,654 @@ func TestSitemapAndRobotsGenerationFailuresReturn500Fault(t *testing.T) {
 	app.ServeHTTP(recR, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
 	if recR.Code != http.StatusInternalServerError {
 		t.Fatalf("GET /robots.txt generation error status = %d, want 500 (body=%s)", recR.Code, recR.Body.String())
+	}
+}
+
+func TestRobotsDefaultAndSiteWideDisallow(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unrestricted default emits Allow slash", func(t *testing.T) {
+		t.Parallel()
+		pkg := sitemaps.New()
+		app := newTestApp(t, nil, laravel.Options{
+			Packages: []laravel.Package{pkg},
+		})
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "Allow: /\n") || strings.Contains(body, "Disallow:") || !strings.Contains(body, "Sitemap: https://acme.test/sitemap.xml\n") {
+			t.Fatalf("unexpected default robots.txt:\n%s", body)
+		}
+	})
+
+	t.Run("site-wide Disallow slash does not emit conflicting Allow slash", func(t *testing.T) {
+		t.Parallel()
+		pkg := sitemaps.New(func(cfg *sitemaps.Config) {
+			cfg.RobotsDisallow = []string{"/"}
+		})
+		app := newTestApp(t, nil, laravel.Options{
+			Packages: []laravel.Package{pkg},
+		})
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "Disallow: /\n") {
+			t.Fatalf("expected Disallow: / in robots.txt:\n%s", body)
+		}
+		if strings.Contains(body, "Allow:") {
+			t.Fatalf("unexpected conflicting Allow rule in robots.txt:\n%s", body)
+		}
+	})
+}
+
+func TestConcurrentCacheMissesCoalesceSingleBuild(t *testing.T) {
+	t.Parallel()
+
+	// Precompute expected XML and ETag so conditional requests can test 304 independently.
+	expectedBuilder, err := sitemaps.NewBuilder("https://acme.test")
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	if err := expectedBuilder.Add(sitemaps.SitemapURL{Loc: "/shared"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	expectedXML, err := expectedBuilder.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	expectedETag := sitemaps.ComputeETag([]byte(expectedXML))
+
+	var buildCalls atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	pkg := sitemaps.New(func(cfg *sitemaps.Config) {
+		cfg.URLProvider = func(context.Context) ([]sitemaps.SitemapURL, error) {
+			if buildCalls.Add(1) == 1 {
+				close(entered)
+			}
+			<-release
+			return []sitemaps.SitemapURL{{Loc: "/shared"}}, nil
+		}
+	})
+	app := newTestApp(t, nil, laravel.Options{
+		Packages: []laravel.Package{pkg},
+	})
+
+	const workers = 32
+	var started sync.WaitGroup
+	var done sync.WaitGroup
+	started.Add(workers)
+	done.Add(workers)
+
+	results := make([]*httptest.ResponseRecorder, workers)
+	for i := range workers {
+		go func(idx int) {
+			defer done.Done()
+			req := httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil)
+			if idx%4 == 0 {
+				req.Header.Set("If-None-Match", expectedETag)
+			} else if idx%4 == 1 {
+				req.Header.Set("If-None-Match", `"stale-etag"`)
+			}
+			rec := httptest.NewRecorder()
+			started.Done()
+			app.ServeHTTP(rec, req)
+			results[idx] = rec
+		}(i)
+	}
+
+	started.Wait()
+	<-entered
+	// Give remaining goroutines time to enter the singleflight wait before releasing.
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	done.Wait()
+
+	if got := buildCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 coalesced provider execution across %d concurrent requests, got %d", workers, got)
+	}
+
+	for i, rec := range results {
+		if i%4 == 0 {
+			if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 || rec.Header().Get("ETag") != expectedETag {
+				t.Fatalf("worker %d expected 304 with ETag %s, got code=%d len=%d etag=%q", i, expectedETag, rec.Code, rec.Body.Len(), rec.Header().Get("ETag"))
+			}
+		} else {
+			if rec.Code != http.StatusOK || rec.Body.String() != expectedXML || rec.Header().Get("ETag") != expectedETag {
+				t.Fatalf("worker %d expected 200 with expected XML, got code=%d etag=%q", i, rec.Code, rec.Header().Get("ETag"))
+			}
+		}
+	}
+}
+
+func TestInvalidateCacheNotUndoneByInFlightBuild(t *testing.T) {
+	t.Parallel()
+
+	var version atomic.Int32
+	version.Store(1)
+
+	enteredV1 := make(chan struct{})
+	releaseV1 := make(chan struct{})
+	var buildCalls atomic.Int32
+
+	pkg := sitemaps.New(func(cfg *sitemaps.Config) {
+		cfg.URLProvider = func(context.Context) ([]sitemaps.SitemapURL, error) {
+			buildCalls.Add(1)
+			v := version.Load()
+			if v == 1 {
+				close(enteredV1)
+				<-releaseV1
+				return []sitemaps.SitemapURL{{Loc: "/v1"}}, nil
+			}
+			return []sitemaps.SitemapURL{{Loc: "/v2"}}, nil
+		}
+	})
+	app := newTestApp(t, nil, laravel.Options{
+		Packages: []laravel.Package{pkg},
+	})
+
+	req1Done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+		req1Done <- rec
+	}()
+
+	<-enteredV1
+
+	// Update underlying data and invalidate cache while Request A is still in flight.
+	version.Store(2)
+	appCtx := app.Context(context.Background())
+	if err := pkg.InvalidateCacheWithError(appCtx); err != nil {
+		t.Fatalf("InvalidateCacheWithError: %v", err)
+	}
+
+	// Release Request A so it finishes after invalidation.
+	close(releaseV1)
+	rec1 := <-req1Done
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "https://acme.test/v1") {
+		t.Fatalf("first request unexpected: code=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// Next request must observe v2, not stale v1 repopulated into cache.
+	rec2 := httptest.NewRecorder()
+	app.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "https://acme.test/v2") {
+		t.Fatalf("post-invalidation request served stale sitemap: code=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	// Third request hits cached v2 without rebuilding again.
+	rec3 := httptest.NewRecorder()
+	app.ServeHTTP(rec3, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if rec3.Code != http.StatusOK || !strings.Contains(rec3.Body.String(), "https://acme.test/v2") {
+		t.Fatalf("cached v2 request unexpected: code=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+	if buildCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 builds (v1 and v2), got %d", buildCalls.Load())
+	}
+}
+
+func TestEmptySitemapAndIndexRejected(t *testing.T) {
+	t.Parallel()
+
+	b, err := sitemaps.NewBuilder("https://acme.test")
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	if _, err := b.Build(); !errors.Is(err, sitemaps.ErrEmptySitemap) {
+		t.Fatalf("empty SitemapBuilder.Build() = %v, want ErrEmptySitemap", err)
+	}
+
+	idx, err := sitemaps.NewIndexBuilder("https://acme.test")
+	if err != nil {
+		t.Fatalf("NewIndexBuilder: %v", err)
+	}
+	if _, err := idx.Build(); !errors.Is(err, sitemaps.ErrEmptySitemap) {
+		t.Fatalf("empty SitemapIndexBuilder.Build() = %v, want ErrEmptySitemap", err)
+	}
+
+	// Mounted handler returns non-cacheable 404 when dynamic provider is empty, and serves 200 once populated.
+	var populated atomic.Bool
+	pkg := sitemaps.New(func(cfg *sitemaps.Config) {
+		cfg.URLProvider = func(context.Context) ([]sitemaps.SitemapURL, error) {
+			if !populated.Load() {
+				return nil, nil
+			}
+			return []sitemaps.SitemapURL{{Loc: "/ready"}}, nil
+		}
+	})
+	app := newTestApp(t, nil, laravel.Options{
+		Packages: []laravel.Package{pkg},
+	})
+
+	recEmpty := httptest.NewRecorder()
+	app.ServeHTTP(recEmpty, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if recEmpty.Code != http.StatusNotFound || recEmpty.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("empty sitemap response = code=%d cache-control=%q, want 404 no-store", recEmpty.Code, recEmpty.Header().Get("Cache-Control"))
+	}
+
+	populated.Store(true)
+	recReady := httptest.NewRecorder()
+	app.ServeHTTP(recReady, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if recReady.Code != http.StatusOK || !strings.Contains(recReady.Body.String(), "https://acme.test/ready") {
+		t.Fatalf("populated sitemap response = code=%d body=%s", recReady.Code, recReady.Body.String())
+	}
+}
+
+func TestValidateLastmodSchemaCompliance(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{input: "2026-03-15", want: "2026-03-15"},
+		{input: "2026-03-15T12:30Z", want: "2026-03-15T12:30:00Z"},
+		{input: "2026-03-15t12:30z", want: "2026-03-15T12:30:00Z"},
+		{input: "2026-03-15T12:30+05:30", want: "2026-03-15T12:30:00+05:30"},
+		{input: "2026-03-15T12:30:00+14:00", want: "2026-03-15T12:30:00+14:00"},
+		{input: "2026-03-15T12:30:00-14:00", want: "2026-03-15T12:30:00-14:00"},
+		{input: "2026-03-15T12:30:00+14:01", wantErr: true},
+		{input: "2026-03-15T12:30:00-14:01", wantErr: true},
+		{input: "2026-03-15T12:30:00+23:59", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		got, err := sitemaps.ValidateLastmod(tc.input)
+		if tc.wantErr {
+			if !errors.Is(err, sitemaps.ErrInvalidLastmod) {
+				t.Errorf("ValidateLastmod(%q) err=%v, want ErrInvalidLastmod", tc.input, err)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("ValidateLastmod(%q) = (%q, %v), want (%q, nil)", tc.input, got, err, tc.want)
+		}
+	}
+}
+
+func TestQueryStringNormalizationAndValidation(t *testing.T) {
+	t.Parallel()
+
+	base, err := sitemaps.ValidateBaseURL("https://acme.test")
+	if err != nil {
+		t.Fatalf("ValidateBaseURL: %v", err)
+	}
+
+	validCases := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "/search?q=hello world", want: "https://acme.test/search?q=hello%20world"},
+		{raw: "/search?q=hello%20world", want: "https://acme.test/search?q=hello%20world"},
+		{raw: "/search?tag=go&tag=xml&q=a+b", want: "https://acme.test/search?tag=go&tag=xml&q=a+b"},
+		{raw: "/search?q=café", want: "https://acme.test/search?q=caf%C3%A9"},
+	}
+	for _, tc := range validCases {
+		got, err := sitemaps.ResolveAndValidateURL(base, tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("ResolveAndValidateURL(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	// Malformed percent-escapes must be rejected across XML, IndexNow, and robots.txt.
+	for _, bad := range []string{"/search?q=%ZZ", "/search?q=100%", "/search?q=%2"} {
+		if _, err := sitemaps.ResolveAndValidateURL(base, bad); !errors.Is(err, sitemaps.ErrInvalidURL) {
+			t.Errorf("ResolveAndValidateURL(%q) err=%v, want ErrInvalidURL", bad, err)
+		}
+		if _, err := sitemaps.TryRobotsTxtResponse([]string{"/"}, nil, "https://acme.test"+bad, 3600); !errors.Is(err, sitemaps.ErrInvalidInput) {
+			t.Errorf("TryRobotsTxtResponse(%q) err=%v, want ErrInvalidInput", bad, err)
+		}
+	}
+
+	// URL length check must apply AFTER query percent-encoding expands bytes.
+	// 24 + 700*3 = 2124 >= 2048 once spaces are encoded as %20, though raw length is 724 < 2048.
+	longSpaced := "/s?q=" + strings.Repeat(" ", 700) + "x"
+	if _, err := sitemaps.ResolveAndValidateURL(base, longSpaced); !errors.Is(err, sitemaps.ErrInvalidURL) {
+		t.Fatalf("expected post-encoding length rejection, got %v", err)
+	}
+
+	// XML escaping is applied separately on top of URI-encoded query strings.
+	b, err := sitemaps.NewBuilder("https://acme.test")
+	if err != nil {
+		t.Fatalf("NewBuilder: %v", err)
+	}
+	if err := b.Add(sitemaps.SitemapURL{Loc: "/search?q=hello world&tag=a+b&tag=café"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	xmlStr, err := b.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	wantLoc := `<loc>https://acme.test/search?q=hello%20world&amp;tag=a+b&amp;tag=caf%C3%A9</loc>`
+	if !strings.Contains(xmlStr, wantLoc) {
+		t.Fatalf("expected %s in XML:\n%s", wantLoc, xmlStr)
+	}
+
+	// robots.txt sitemap URL encodes spaces in query.
+	robotsRes, err := sitemaps.TryRobotsTxtResponse([]string{"/"}, nil, "https://acme.test/sitemap.xml?q=hello world&x=1+2", 3600)
+	if err != nil {
+		t.Fatalf("TryRobotsTxtResponse: %v", err)
+	}
+	if !strings.Contains(string(robotsRes.Body), "Sitemap: https://acme.test/sitemap.xml?q=hello%20world&x=1+2\n") {
+		t.Fatalf("unexpected robots.txt body:\n%s", string(robotsRes.Body))
+	}
+
+	// IndexNow encodes spaces and rejects malformed percent escapes in query strings.
+	var submittedURLs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			URLList []string `json:"urlList"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&p)
+		submittedURLs = p.URLList
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := sitemaps.DefaultConfig()
+	cfg.BaseURL = "https://acme.test"
+	cfg.IndexNowKey = "indexnow-key-1234"
+	cfg.IndexNowEndpoint = srv.URL
+	cfg.AllowInsecureEndpoint = true
+	cfg.HTTPClient = srv.Client()
+	client := sitemaps.NewIndexNowClient(cfg)
+
+	if _, err := client.SubmitURLs(context.Background(), []string{"https://acme.test/search?q=%ZZ"}); !errors.Is(err, sitemaps.ErrInvalidURL) {
+		t.Fatalf("IndexNow malformed query err=%v, want ErrInvalidURL", err)
+	}
+	if _, err := client.SubmitURLs(context.Background(), []string{"https://acme.test/search?q=hello world&a=1+2"}); err != nil {
+		t.Fatalf("IndexNow valid query failed: %v", err)
+	}
+	if len(submittedURLs) != 1 || submittedURLs[0] != "https://acme.test/search?q=hello%20world&a=1+2" {
+		t.Fatalf("unexpected IndexNow submitted URLs: %v", submittedURLs)
+	}
+}
+
+func TestSplitIntoChunksAppendDoesNotCorruptNextChunk(t *testing.T) {
+	t.Parallel()
+
+	chunks, err := sitemaps.SplitIntoChunks([]int{1, 2, 3, 4}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunks[0] = append(chunks[0], 99)
+	if chunks[1][0] != 3 {
+		t.Fatalf("append corrupted the next chunk: got %d, want 3", chunks[1][0])
+	}
+}
+
+func TestIPv6HostFormattingInIndexNow(t *testing.T) {
+	t.Parallel()
+
+	var gotPayload struct {
+		Host        string   `json:"host"`
+		KeyLocation string   `json:"keyLocation"`
+		URLList     []string `json:"urlList"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := sitemaps.DefaultConfig()
+	cfg.BaseURL = "https://[2001:DB8::1]:8443"
+	cfg.IndexNowKey = "indexnow-key-1234"
+	cfg.IndexNowEndpoint = srv.URL
+	cfg.AllowInsecureEndpoint = true
+	cfg.HTTPClient = srv.Client()
+	client := sitemaps.NewIndexNowClient(cfg)
+
+	if _, err := client.SubmitURLs(context.Background(), []string{"https://[2001:db8::1]:8443/page"}); err != nil {
+		t.Fatalf("SubmitURLs IPv6 failed: %v", err)
+	}
+	if gotPayload.Host != "[2001:db8::1]:8443" {
+		t.Fatalf("payload.Host = %q, want %q", gotPayload.Host, "[2001:db8::1]:8443")
+	}
+	if gotPayload.KeyLocation != "https://[2001:db8::1]:8443/indexnow-key-1234.txt" {
+		t.Fatalf("payload.KeyLocation = %q", gotPayload.KeyLocation)
+	}
+
+	// Mismatch diagnostic must also preserve IPv6 brackets.
+	_, err := client.SubmitURLs(context.Background(), []string{"https://[2001:db8::2]:8443/page"})
+	if !errors.Is(err, sitemaps.ErrHostMismatch) {
+		t.Fatalf("expected ErrHostMismatch, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "https://[2001:db8::2]:8443") || !strings.Contains(err.Error(), "[2001:db8::1]:8443") {
+		t.Fatalf("diagnostic error lost IPv6 brackets: %v", err)
+	}
+}
+
+func TestIndexNowRetryAfterHTTPDate(t *testing.T) {
+	t.Parallel()
+
+	futureDate := time.Now().UTC().Add(30 * time.Second).Format(http.TimeFormat)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", futureDate)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	cfg := sitemaps.DefaultConfig()
+	cfg.BaseURL = "https://acme.test"
+	cfg.IndexNowKey = "indexnow-key-1234"
+	cfg.IndexNowEndpoint = srv.URL
+	cfg.AllowInsecureEndpoint = true
+	cfg.HTTPClient = srv.Client()
+	client := sitemaps.NewIndexNowClient(cfg)
+
+	_, err := client.SubmitURLs(context.Background(), []string{"https://acme.test/p"})
+	var smErr *sitemaps.Error
+	if !errors.As(err, &smErr) || !errors.Is(err, sitemaps.ErrIndexNowRateLimited) {
+		t.Fatalf("expected ErrIndexNowRateLimited, got %v", err)
+	}
+	if smErr.RetryAfterSecs == nil || *smErr.RetryAfterSecs == 0 || *smErr.RetryAfterSecs > 35 {
+		t.Fatalf("expected RetryAfterSecs in (0, 35], got %v", smErr.RetryAfterSecs)
+	}
+}
+
+func TestCacheTTLOverflowRejected(t *testing.T) {
+	t.Parallel()
+
+	const maxTTL = uint64(math.MaxInt64 / int64(time.Second))
+
+	for _, validTTL := range []uint64{0, sitemaps.DefaultCacheTTLSecs, maxTTL} {
+		cfg := sitemaps.DefaultConfig()
+		cfg.BaseURL = "https://acme.test"
+		cfg.CacheTTLSecs = validTTL
+		if _, err := sitemaps.NewService(cfg); err != nil {
+			t.Errorf("NewService(ttl=%d) failed: %v", validTTL, err)
+		}
+		res, err := sitemaps.CachedXMLResponse(context.Background(), "ttl-ok", web.NewRequest(httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil)), validTTL, func(context.Context) (string, error) {
+			return "<urlset/>", nil
+		})
+		if err != nil || res == nil || res.Status != http.StatusOK {
+			t.Errorf("CachedXMLResponse(ttl=%d) = (%v, %v), want 200 nil", validTTL, res, err)
+		}
+	}
+
+	for _, badTTL := range []uint64{maxTTL + 1, math.MaxUint64} {
+		cfg := sitemaps.DefaultConfig()
+		cfg.BaseURL = "https://acme.test"
+		cfg.CacheTTLSecs = badTTL
+		if _, err := sitemaps.NewService(cfg); !errors.Is(err, sitemaps.ErrInvalidInput) {
+			t.Errorf("NewService(ttl=%d) err=%v, want ErrInvalidInput", badTTL, err)
+		}
+
+		called := false
+		if _, err := sitemaps.CachedXMLResponse(context.Background(), "ttl-bad", web.NewRequest(httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil)), badTTL, func(context.Context) (string, error) {
+			called = true
+			return "<urlset/>", nil
+		}); !errors.Is(err, sitemaps.ErrInvalidInput) {
+			t.Errorf("CachedXMLResponse(ttl=%d) err=%v, want ErrInvalidInput", badTTL, err)
+		}
+		if called {
+			t.Errorf("CachedXMLResponse(ttl=%d) invoked build despite invalid TTL", badTTL)
+		}
+	}
+}
+
+type failingCacheStore struct {
+	err error
+}
+
+func (f failingCacheStore) Get(context.Context, string) ([]byte, error) { return nil, f.err }
+func (f failingCacheStore) Put(context.Context, string, []byte, time.Duration) error {
+	return f.err
+}
+func (f failingCacheStore) CompareAndSwap(context.Context, string, []byte, []byte, time.Duration) (bool, error) {
+	return false, f.err
+}
+func (f failingCacheStore) Increment(context.Context, string, int64) (int64, bool, error) {
+	return 0, false, f.err
+}
+func (f failingCacheStore) Forget(context.Context, string) error { return f.err }
+func (f failingCacheStore) Flush(context.Context) error          { return f.err }
+func (f failingCacheStore) AcquireLock(context.Context, string, string, time.Duration) (bool, error) {
+	return false, f.err
+}
+func (f failingCacheStore) ReleaseLock(context.Context, string, string) (bool, error) {
+	return false, f.err
+}
+func (f failingCacheStore) LockOwner(context.Context, string) (string, error) { return "", f.err }
+
+var _ cache.Store = failingCacheStore{}
+
+func TestFailingCacheStoreObservableAndInvalidateReturnsError(t *testing.T) {
+	t.Parallel()
+
+	backendErr := errors.New("redis connection refused")
+	var mu sync.Mutex
+	var ops []string
+
+	pkg := sitemaps.New(func(cfg *sitemaps.Config) {
+		cfg.URLs = []sitemaps.SitemapURL{{Loc: "/fallback-ok"}}
+		cfg.OnCacheError = func(_ context.Context, op, _ string, err error) {
+			if !errors.Is(err, backendErr) {
+				t.Errorf("OnCacheError op=%s got err=%v, want %v", op, err, backendErr)
+			}
+			mu.Lock()
+			ops = append(ops, op)
+			mu.Unlock()
+		}
+	})
+
+	app := newTestApp(t, nil, laravel.Options{
+		Packages: []laravel.Package{pkg},
+		Register: func(r *laravel.Registrar) error {
+			r.CacheStore("memory", failingCacheStore{err: backendErr})
+			return nil
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://acme.test/fallback-ok") {
+		t.Fatalf("expected best-effort 200 XML despite failing cache: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	recorded := append([]string(nil), ops...)
+	mu.Unlock()
+	if len(recorded) == 0 {
+		t.Fatal("expected failing cache operations to be reported via OnCacheError")
+	}
+
+	appCtx := app.Context(context.Background())
+	if err := pkg.InvalidateCacheWithError(appCtx); !errors.Is(err, backendErr) {
+		t.Fatalf("InvalidateCacheWithError = %v, want %v", err, backendErr)
+	}
+
+	// Compatibility wrapper InvalidateCache also reports backend failure via OnCacheError.
+	pkg.InvalidateCache(appCtx)
+	mu.Lock()
+	sawInvalidate := false
+	for _, op := range ops {
+		if op == "invalidate" {
+			sawInvalidate = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !sawInvalidate {
+		t.Fatalf("expected InvalidateCache failure to be reported via OnCacheError, ops=%v", ops)
+	}
+}
+
+func makeStatic50kService(b *testing.B) (*laravel.App, string) {
+	b.Helper()
+	urls := make([]sitemaps.SitemapURL, sitemaps.MaxURLsPerSitemap)
+	for i := range urls {
+		urls[i] = sitemaps.SitemapURL{
+			Loc:      "/item/" + strings.Repeat("x", 10),
+			Priority: sitemaps.PriorityPtr(0.5),
+			Images:   []sitemaps.SitemapImage{{Loc: "/img.png"}},
+		}
+	}
+	pkg := sitemaps.New(func(cfg *sitemaps.Config) {
+		cfg.URLs = urls
+	})
+	app := newTestApp(b, nil, laravel.Options{
+		Packages: []laravel.Package{pkg},
+	})
+	// Warm the cache once.
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+	if rec.Code != http.StatusOK {
+		b.Fatalf("warm GET /sitemap.xml status=%d", rec.Code)
+	}
+	return app, rec.Header().Get("ETag")
+}
+
+func BenchmarkSitemapCachedGET50k(b *testing.B) {
+	app, _ := makeStatic50kService(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil))
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status=%d", rec.Code)
+		}
+	}
+}
+
+func BenchmarkSitemapConditional304_50k(b *testing.B) {
+	app, etag := makeStatic50kService(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodGet, "/sitemap.xml", nil)
+		req.Header.Set("If-None-Match", etag)
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotModified {
+			b.Fatalf("status=%d", rec.Code)
+		}
+	}
+}
+
+func BenchmarkRobots50k(b *testing.B) {
+	app, _ := makeStatic50kService(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/robots.txt", nil))
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status=%d", rec.Code)
+		}
 	}
 }

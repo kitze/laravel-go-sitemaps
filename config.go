@@ -67,6 +67,10 @@ type Config struct {
 
 	// HTTPClient overrides the outbound HTTP client for IndexNow submissions.
 	HTTPClient *http.Client
+
+	// OnCacheError optionally receives non-fatal cache read, write, or invalidation errors.
+	// When nil, cache errors are logged via slog.WarnContext.
+	OnCacheError func(ctx context.Context, op, key string, err error)
 }
 
 // DefaultConfig returns safe defaults matching laravel-rust-sitemaps.
@@ -78,7 +82,6 @@ func DefaultConfig() Config {
 		RobotsPath:            DefaultRobotsPath,
 		MountRoutes:           true,
 		MountIndexNowKeyRoute: true,
-		RobotsAllow:           []string{"/"},
 	}
 }
 

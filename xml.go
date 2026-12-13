@@ -224,7 +224,73 @@ func parseAndResolveURL(baseURL *url.URL, raw string) (*url.URL, error) {
 	if resolved.Path == "" {
 		resolved.Path = "/"
 	}
+	normQuery, err := normalizeRawQuery(resolved.RawQuery)
+	if err != nil {
+		return nil, wrapError(ErrInvalidURL, err.Error(), nil)
+	}
+	resolved.RawQuery = normQuery
 	return resolved, nil
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isRFC3986QueryChar(b byte) bool {
+	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '-', '.', '_', '~',
+		'!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=',
+		':', '@',
+		'/', '?':
+		return true
+	}
+	return false
+}
+
+// normalizeRawQuery validates percent-encoding in raw and percent-encodes any characters not
+// permitted literally in an RFC 3986 query component, preserving existing valid percent-escapes,
+// parameter order, repeated parameters, and literal '+' semantics.
+func normalizeRawQuery(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	const upperHex = "0123456789ABCDEF"
+	var b strings.Builder
+	needsWrite := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '%' {
+			if i+2 >= len(raw) || !isHexDigit(raw[i+1]) || !isHexDigit(raw[i+2]) {
+				return "", fmt.Errorf("malformed percent-encoding in query string")
+			}
+			if needsWrite {
+				b.WriteString(raw[i : i+3])
+			}
+			i += 2
+			continue
+		}
+		if isRFC3986QueryChar(c) {
+			if needsWrite {
+				b.WriteByte(c)
+			}
+			continue
+		}
+		if !needsWrite {
+			b.Grow(len(raw) + 16)
+			b.WriteString(raw[:i])
+			needsWrite = true
+		}
+		b.WriteByte('%')
+		b.WriteByte(upperHex[c>>4])
+		b.WriteByte(upperHex[c&0x0F])
+	}
+	if !needsWrite {
+		return raw, nil
+	}
+	return b.String(), nil
 }
 
 // ResolveAndValidateURL resolves a relative path or validates an absolute http(s) URL against baseURL,
@@ -253,9 +319,12 @@ func resolveAndValidateImageURL(baseURL *url.URL, allowedHosts map[string]struct
 	if !allowed {
 		host := strings.ToLower(resolved.Hostname())
 		_, okHost := allowedHosts[host]
+		if !okHost && strings.Contains(host, ":") {
+			_, okHost = allowedHosts["["+host+"]"]
+		}
 		okHostPort := false
-		if port := resolved.Port(); port != "" {
-			_, okHostPort = allowedHosts[host+":"+port]
+		if resolved.Port() != "" {
+			_, okHostPort = allowedHosts[hostWithOptionalPort(resolved)]
 		}
 		allowed = okHost || okHostPort
 	}
@@ -317,7 +386,9 @@ func ValidateLastmod(raw string) (string, error) {
 	}
 
 	pos := 16
+	hasSeconds := false
 	if pos < len(trimmed) && trimmed[pos] == ':' {
+		hasSeconds = true
 		if pos+3 > len(trimmed) {
 			return "", wrapError(ErrInvalidLastmod, "incomplete seconds", nil)
 		}
@@ -342,24 +413,27 @@ func ValidateLastmod(raw string) (string, error) {
 	tz := trimmed[pos:]
 	switch {
 	case tz == "Z" || tz == "z":
+		tz = "Z"
 	case len(tz) == 6 && (tz[0] == '+' || tz[0] == '-') && tz[3] == ':':
 		tzH, ok1 := parseUintDigits(tz[1:3])
 		tzM, ok2 := parseUintDigits(tz[4:6])
-		if !ok1 || !ok2 || tzH > 23 || tzM > 59 {
+		if !ok1 || !ok2 || tzH > 14 || tzM > 59 || (tzH == 14 && tzM != 0) {
 			return "", wrapError(ErrInvalidLastmod, "timezone offset out of range", nil)
 		}
 	default:
 		return "", wrapError(ErrInvalidLastmod, "missing or invalid timezone designator", nil)
 	}
 
-	buf := []byte(trimmed)
-	if buf[10] == 't' {
-		buf[10] = 'T'
+	var out strings.Builder
+	out.Grow(len(trimmed) + 3)
+	out.WriteString(trimmed[:10])
+	out.WriteByte('T')
+	out.WriteString(trimmed[11:pos])
+	if !hasSeconds {
+		out.WriteString(":00")
 	}
-	if buf[len(buf)-1] == 'z' {
-		buf[len(buf)-1] = 'Z'
-	}
-	return string(buf), nil
+	out.WriteString(tz)
+	return out.String(), nil
 }
 
 func parseUintDigits(s string) (uint32, bool) {
@@ -593,6 +667,9 @@ func (b *SitemapBuilder) Build() (string, error) {
 
 // BuildWithMaxBytes serializes the sitemap enforcing an explicit byte budget (including closing tag).
 func (b *SitemapBuilder) BuildWithMaxBytes(maxBytes int) (string, error) {
+	if len(b.entries) == 0 {
+		return "", wrapError(ErrEmptySitemap, "sitemap must contain at least one URL entry", nil)
+	}
 	reserve := min(128+len(b.entries)*140, maxInitialXMLBuffer, maxBytes)
 	var xml strings.Builder
 	if reserve > 0 {
@@ -725,6 +802,9 @@ func (b *SitemapIndexBuilder) Build() (string, error) {
 
 // BuildWithMaxBytes serializes the sitemap index enforcing an explicit byte budget.
 func (b *SitemapIndexBuilder) BuildWithMaxBytes(maxBytes int) (string, error) {
+	if len(b.entries) == 0 {
+		return "", wrapError(ErrEmptySitemap, "sitemap index must contain at least one sitemap entry", nil)
+	}
 	reserve := min(128+len(b.entries)*110, maxInitialXMLBuffer, maxBytes)
 	var xml strings.Builder
 	if reserve > 0 {
@@ -765,7 +845,7 @@ func SplitIntoChunks[T any](urls []T, chunkSize int) ([][]T, error) {
 	chunks := make([][]T, 0, (len(urls)+effective-1)/effective)
 	for start := 0; start < len(urls); start += effective {
 		end := min(start+effective, len(urls))
-		chunks = append(chunks, urls[start:end])
+		chunks = append(chunks, urls[start:end:end])
 	}
 	return chunks, nil
 }

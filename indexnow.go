@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -31,8 +32,9 @@ type IndexNowResult struct {
 
 // IndexNowClient submits updated URLs to IndexNow and serves the /{key}.txt ownership file.
 type IndexNowClient struct {
-	cfg        Config
-	httpClient *http.Client
+	cfg             Config
+	httpClient      *http.Client
+	fallbackTimeout time.Duration
 }
 
 // NewIndexNowClient constructs a new IndexNowClient from Config.
@@ -46,7 +48,11 @@ func NewIndexNowClient(cfg Config) *IndexNowClient {
 			},
 		}
 	}
-	return &IndexNowClient{cfg: cfg, httpClient: client}
+	return &IndexNowClient{
+		cfg:             cfg,
+		httpClient:      client,
+		fallbackTimeout: indexNowRequestTimeout,
+	}
 }
 
 // String redacts the IndexNow key.
@@ -140,67 +146,12 @@ func (c *IndexNowClient) SubmitURLs(ctx context.Context, urls []string) (IndexNo
 			return IndexNowResult{}, wrapError(ErrInvalidInput, "failed to encode IndexNow payload", err)
 		}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(bodyBytes))
+		statusCode, err := c.submitBatch(ctx, endpoint.String(), bodyBytes, batchIdx, submitted)
 		if err != nil {
-			return IndexNowResult{}, &Error{
-				Status:        http.StatusBadGateway,
-				Code:          ErrIndexNowTransport.Code,
-				Message:       fmt.Sprintf("IndexNow HTTP transport error on batch %d (after submitting %d URLs)", batchIdx, submitted),
-				SubmittedURLs: submitted,
-				FailedBatch:   batchIdx,
-				Err:           err,
-			}
+			return IndexNowResult{}, err
 		}
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
-		req.Header.Set("Accept", "application/json")
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return IndexNowResult{}, &Error{
-				Status:        http.StatusBadGateway,
-				Code:          ErrIndexNowTransport.Code,
-				Message:       fmt.Sprintf("IndexNow HTTP transport error on batch %d (after submitting %d URLs)", batchIdx, submitted),
-				SubmittedURLs: submitted,
-				FailedBatch:   batchIdx,
-				Err:           err,
-			}
-		}
-		// Drain and close without logging or reflecting untrusted upstream response body.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		resp.Body.Close()
-
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
-			statuses = append(statuses, resp.StatusCode)
-			submitted += len(batch)
-			continue
-		}
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			var retryPtr *uint64
-			if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-				if secs, err := strconv.ParseUint(ra, 10, 64); err == nil {
-					retryPtr = &secs
-				}
-			}
-			return IndexNowResult{}, &Error{
-				Status:         http.StatusTooManyRequests,
-				Code:           ErrIndexNowRateLimited.Code,
-				Message:        fmt.Sprintf("IndexNow API rate limited submission on batch %d (after submitting %d URLs)", batchIdx, submitted),
-				RetryAfterSecs: retryPtr,
-				SubmittedURLs:  submitted,
-				FailedBatch:    batchIdx,
-				UpstreamStatus: resp.StatusCode,
-			}
-		}
-
-		return IndexNowResult{}, &Error{
-			Status:         http.StatusBadGateway,
-			Code:           ErrIndexNowAPI.Code,
-			Message:        fmt.Sprintf("IndexNow API rejected batch %d with HTTP status %d (after submitting %d URLs)", batchIdx, resp.StatusCode, submitted),
-			SubmittedURLs:  submitted,
-			FailedBatch:    batchIdx,
-			UpstreamStatus: resp.StatusCode,
-		}
+		statuses = append(statuses, statusCode)
+		submitted += len(batch)
 	}
 
 	return IndexNowResult{
@@ -208,6 +159,108 @@ func (c *IndexNowClient) SubmitURLs(ctx context.Context, urls []string) (IndexNo
 		Batches:       len(statuses),
 		Statuses:      statuses,
 	}, nil
+}
+
+func (c *IndexNowClient) submitBatch(ctx context.Context, endpoint string, bodyBytes []byte, batchIdx, submitted int) (int, error) {
+	batchCtx := ctx
+	if c.httpClient.Timeout <= 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			timeout := c.fallbackTimeout
+			if timeout <= 0 {
+				timeout = indexNowRequestTimeout
+			}
+			var cancel context.CancelFunc
+			batchCtx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+	}
+
+	req, err := http.NewRequestWithContext(batchCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return 0, &Error{
+			Status:        http.StatusBadGateway,
+			Code:          ErrIndexNowTransport.Code,
+			Message:       fmt.Sprintf("IndexNow HTTP transport error on batch %d (after submitting %d URLs)", batchIdx, submitted),
+			SubmittedURLs: submitted,
+			FailedBatch:   batchIdx,
+			Err:           err,
+		}
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, &Error{
+			Status:        http.StatusBadGateway,
+			Code:          ErrIndexNowTransport.Code,
+			Message:       fmt.Sprintf("IndexNow HTTP transport error on batch %d (after submitting %d URLs)", batchIdx, submitted),
+			SubmittedURLs: submitted,
+			FailedBatch:   batchIdx,
+			Err:           err,
+		}
+	}
+	defer resp.Body.Close()
+
+	// Drain and close without logging or reflecting untrusted upstream response body.
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
+		return 0, &Error{
+			Status:        http.StatusBadGateway,
+			Code:          ErrIndexNowTransport.Code,
+			Message:       fmt.Sprintf("IndexNow HTTP transport error on batch %d (after submitting %d URLs)", batchIdx, submitted),
+			SubmittedURLs: submitted,
+			FailedBatch:   batchIdx,
+			Err:           err,
+		}
+	}
+
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+		return resp.StatusCode, nil
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		retryPtr := parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+		return 0, &Error{
+			Status:         http.StatusTooManyRequests,
+			Code:           ErrIndexNowRateLimited.Code,
+			Message:        fmt.Sprintf("IndexNow API rate limited submission on batch %d (after submitting %d URLs)", batchIdx, submitted),
+			RetryAfterSecs: retryPtr,
+			SubmittedURLs:  submitted,
+			FailedBatch:    batchIdx,
+			UpstreamStatus: resp.StatusCode,
+		}
+	}
+
+	return 0, &Error{
+		Status:         http.StatusBadGateway,
+		Code:           ErrIndexNowAPI.Code,
+		Message:        fmt.Sprintf("IndexNow API rejected batch %d with HTTP status %d (after submitting %d URLs)", batchIdx, resp.StatusCode, submitted),
+		SubmittedURLs:  submitted,
+		FailedBatch:    batchIdx,
+		UpstreamStatus: resp.StatusCode,
+	}
+}
+
+func parseRetryAfter(raw string, now time.Time) *uint64 {
+	ra := strings.TrimSpace(raw)
+	if ra == "" {
+		return nil
+	}
+	if secs, err := strconv.ParseUint(ra, 10, 64); err == nil {
+		return &secs
+	}
+	if until, err := http.ParseTime(ra); err == nil {
+		d := until.Sub(now)
+		var secs uint64
+		if d > 0 {
+			secs = uint64(d / time.Second)
+			if d%time.Second != 0 {
+				secs++
+			}
+		}
+		return &secs
+	}
+	return nil
 }
 
 func buildKeyLocation(base *url.URL, key string) string {
@@ -218,7 +271,10 @@ func buildKeyLocation(base *url.URL, key string) string {
 func hostWithOptionalPort(u *url.URL) string {
 	host := strings.ToLower(u.Hostname())
 	if port := u.Port(); port != "" {
-		return host + ":" + port
+		return net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
 	}
 	return host
 }
@@ -257,6 +313,11 @@ func validateSameOriginIndexNowURL(base *url.URL, expectedHost, raw string) (str
 	}
 	parsed.Scheme = scheme
 	parsed.Host = strings.ToLower(parsed.Host)
+	normQuery, err := normalizeRawQuery(parsed.RawQuery)
+	if err != nil {
+		return "", wrapError(ErrInvalidURL, err.Error(), nil)
+	}
+	parsed.RawQuery = normQuery
 	finalStr := parsed.String()
 	if len(finalStr) >= MaxURLLength {
 		return "", wrapError(ErrInvalidURL, fmt.Sprintf("IndexNow URL length %d must be less than %d bytes", len(finalStr), MaxURLLength), nil)
